@@ -98,16 +98,15 @@ static void cache_clear(struct pvr_cache *c) {
    every tile. */
 static void cache_write_region(struct pvr_cache *c, int h) {
     pvr_ra_group_t group = { .flags = pvr_ra_group_flags(0, 1, c->presort) };
-    int bin_size[PVR_OPB_COUNT];
     int l;
 
     for(l = 0; l < PVR_OPB_COUNT; l++) {
-        bin_size[l] = c->opb_block[l];
+        group.bin_size[l] = c->opb_block[l];
         group.opb[l] = (c->lists & BIT(l)) ? first_block(c, h, l, 0) :
                                             PVR_RA_LIST_EMPTY;
     }
 
-    pvr_ra_write(c->base[h] + c->region, pvr_state.tw, pvr_state.th, bin_size,
+    pvr_ra_write(c->base[h] + c->region, pvr_state.tw, pvr_state.th,
                  &group, 1, NULL);
 }
 

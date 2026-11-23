@@ -129,6 +129,7 @@ typedef struct {
     bool      tile_matrix_empty;              /* Every tile left out: don't render */
     uint64_t  tile_matrix_presort[PVR_MAX_LIST_GROUPS][PVR_TILE_MAX];  /* tile_presort it was built from */
     uint64_t  tile_matrix_skipped[PVR_TILE_MAX];  /* tile_skipped it was built from */
+    uint32_t  opb_overflow_size;              /* Size of that space: opb_overflow_count OPB sets of the largest list group */
 } pvr_ta_buffers_t;
 
 // DMA buffers structure: we have two sets of these
@@ -137,6 +138,7 @@ typedef struct {
     uint32_t    ptr[PVR_OPB_COUNT];    // DMA buffer write pointer, if used
     uint32_t    size[PVR_OPB_COUNT];   // DMA buffer sizes, or zero if none
     int         ready;                 // >0 if these buffers are ready to be DMAed
+    uint32_t    group_end[PVR_MAX_LIST_GROUPS][PVR_OPB_COUNT]; // End of each list group's data (list continuation)
 } pvr_dma_buffers_t;
 
 // Frame buffers structure: we have two sets of these
@@ -198,6 +200,13 @@ typedef struct {
     // List continuation state
     int       group_count;               // List groups per scene (>= 1)
     int       group_cur;                 // Group being submitted
+    uint32_t  group_lists[PVR_MAX_LIST_GROUPS];      // (1 << idx) for each list the group has bins for
+    uint32_t  group_reg_mask[PVR_MAX_LIST_GROUPS];   // TA_ALLOC_CTRL value of each group
+    uint32_t  group_opb[PVR_MAX_LIST_GROUPS];        // Offset of each group's first OPBs from the OPB area
+    uint32_t  group_bin_size[PVR_MAX_LIST_GROUPS][PVR_OPB_COUNT]; // Bin size of each list in each group, in bytes
+    uint8_t   lists_done_target[PVR_OPB_COUNT];      // Done interrupts expected per scene for each list (groups using it)
+    int       dma_group;                 // Group being DMAed (DMA mode)
+    int       dma_group_fed;             // >0 once the DMA has sent all of dma_group
 
     semaphore_t         dma_lock;       // Locked if a DMA is in progress (vertex or texture)
     int     ta_checked_ready;           // >0 if the TA has been checked to be ready for the new scene
@@ -321,6 +330,17 @@ extern volatile pvr_state_t pvr_state;
 /* Initialize buffers for TA/ISP/TSP usage; -1 if they don't fit */
 int pvr_allocate_buffers(const pvr_init_params_t *params);
 
+/* Done interrupts list `list` raises up to the end of group `group`: one
+   per group from 0 to `group` that has the list. */
+static inline int pvr_lists_done_by(int group, int list) {
+    int g, n = 0;
+
+    for(g = 0; g <= group; g++)
+        n += !!(pvr_state.group_lists[g] & BIT(list));
+
+    return n;
+}
+
 /* Fill the tile matrices (after it's initialized) */
 void pvr_init_tile_matrices(bool presort);
 
@@ -368,18 +388,20 @@ typedef struct pvr_ra_group {
     /* If not NULL, PVR_RA_PRESORT is also set on the entry of tile (x, y)
        when bit x of presort[y] is set. */
     const volatile uint64_t *presort;
+
+    /* First-block size of each list in this group, in bytes */
+    uint32_t    bin_size[PVR_OPB_COUNT];
 } pvr_ra_group_t;
 
 /* Write a full region array at VRAM offset tile_matrix (the address that
    goes into PVR_ISP_TILEMAT_ADDR; the header goes before it): the dummy
    entry, then group_count entries per tile of a tw x th grid, entry p taking
-   its flags and list bases from groups[p]. bin_size[list] is the first-block
-   size of each list in bytes. If skipped isn't NULL, tile (x, y) gets no
-   entries when bit x of skipped[y] is set. Returns the size in bytes from
-   tile_matrix to the end of the array, which is PVR_RA_SIZE(0, 0, 0) if
-   only the dummy entry was written: such an array must not be rendered. */
+   its flags, list bases and bin sizes from groups[p]. If skipped isn't
+   NULL, tile (x, y) gets no entries when bit x of skipped[y] is set.
+   Returns the size in bytes from tile_matrix to the end of the array, which
+   is PVR_RA_SIZE(0, 0, 0) if only the dummy entry was written: such an
+   array must not be rendered. */
 size_t pvr_ra_write(uint32_t tile_matrix, int tw, int th,
-                    const int bin_size[PVR_OPB_COUNT],
                     const pvr_ra_group_t *groups, int group_count,
                     const volatile uint64_t *skipped);
 
@@ -402,6 +424,16 @@ void pvr_rebuild_tile_matrices(void);
 
 
 /**** pvr_misc.c ******************************************************/
+
+/* Move the TA on to list group `group` of the scene being registered: its
+   first OPBs and bin sizes, then TA_LIST_CONT. The previous group's lists
+   must all be done. */
+void pvr_ta_continue_group(int group);
+
+/* With vertex DMA and several list groups: once the DMA has sent all of the
+   current group and the TA has finished its lists, continue to the next
+   group and DMA it. Called from interrupt context. */
+void pvr_dma_group_advance(void);
 
 /* What event is happening (for pvr_sync_stats)? */
 #define PVR_SYNC_VBLANK     1   /* VBlank IRQ */

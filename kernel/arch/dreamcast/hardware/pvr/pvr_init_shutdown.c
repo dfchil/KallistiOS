@@ -64,11 +64,32 @@ int pvr_init(const pvr_init_params_t *params) {
         return -1;
     }
 
-    if(params->list_group_count > 1 && params->dma_enabled) {
-        dbglog(DBG_ERROR, "pvr: list continuation (list_group_count %d) can't "
-               "be used with vertex DMA (dma_enabled)\n",
-               params->list_group_count);
-        return -1;
+    /* Check the bin sizes of each list group: valid sizes, at least one
+       list per group */
+    if(params->list_groups) {
+        int g, i, groups = params->list_group_count > 1 ?
+                           params->list_group_count : 1;
+
+        for(g = 0; g < groups; g++) {
+            const int *sizes = params->list_groups[g].opb_sizes;
+            int used = 0;
+
+            for(i = 0; i < PVR_OPB_COUNT; i++) {
+                if(sizes[i] != PVR_BINSIZE_0 && sizes[i] != PVR_BINSIZE_8 &&
+                   sizes[i] != PVR_BINSIZE_16 && sizes[i] != PVR_BINSIZE_32) {
+                    dbglog(DBG_ERROR, "pvr: list group %d: invalid bin size "
+                           "%d for list %d\n", g, sizes[i], i);
+                    return -1;
+                }
+
+                used |= sizes[i];
+            }
+
+            if(!used) {
+                dbglog(DBG_ERROR, "pvr: list group %d has no list\n", g);
+                return -1;
+            }
+        }
     }
 
     /* Clear out video memory */
@@ -208,6 +229,17 @@ int pvr_init(const pvr_init_params_t *params) {
 int pvr_shutdown(void) {
     if(!pvr_state.valid)
         return -1;
+
+    /* With vertex DMA, a scene's DMA goes on from interrupt to interrupt
+       after pvr_scene_finish() (with several list groups, waiting for the
+       TA between groups). Let it finish: reset in the middle of it, a
+       scene with list groups after the next pvr_init() never registers. */
+    if(pvr_state.dma_mode) {
+        pvr_wait_ready();
+
+        if(sem_wait_timed((semaphore_t *)&pvr_state.dma_lock, 100) == 0)
+            sem_signal((semaphore_t *)&pvr_state.dma_lock);
+    }
 
     /* Free cached object lists, waiting for any render using them */
     pvr_cache_shutdown();
