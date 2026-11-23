@@ -105,6 +105,7 @@ This page serves as an index for all KallistiOS examples.
 - pvr
   - bgplane_horizon
   - bumpmap
+  - cache_static_screen
   - cheap_shadow
   - fb_tex
   - listcont_mirror
