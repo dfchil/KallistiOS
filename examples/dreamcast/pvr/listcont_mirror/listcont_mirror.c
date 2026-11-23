@@ -515,7 +515,7 @@ int main(int argc, char *argv[]) {
         if((frame++ % 30) == 0 || pressed) {
             snprintf(l1, sizeof(l1), "%s%s%s",
                      two_groups ? "2 groups: mirror in group 1" :
-                                "1 group: banners over the mirror",
+                                "1 group: banners over mirror",
                      dma ? ", DMA" : "", fsaa ? ", FSAA" : "");
             text_render_time(l2, sizeof(l2));
             text_set(l1, l2);
