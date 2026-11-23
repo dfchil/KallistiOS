@@ -103,6 +103,7 @@ This page serves as an index for all KallistiOS examples.
 - pthread
   - general
 - pvr
+  - bgplane_horizon
   - bumpmap
   - cheap_shadow
   - fb_tex
