@@ -19,10 +19,18 @@
    but the banners of the view ahead are drawn over the mirror, and the
    translucent polygons of both views are sorted together.
 
+   Each group has its own bin sizes (pvr_init_params_t::list_groups): the
+   mirror covers a few tiles with few polygons, so its group gets 8-word
+   bins where the view ahead has 16.
+
+   The scene can also go to the TA by vertex DMA: pvr_list_continue() then
+   only ends the group in each list's vertex buffer, and the DMA sends the
+   groups in order when the scene is finished.
+
    Controls: A switches between one and two groups (the mode also changes by
-   itself every 5 seconds until A is pressed), Y toggles FSAA, Start exits.
-   The mode and the PVR render time are shown on screen and printed on the
-   serial console.
+   itself every 5 seconds until A is pressed), X toggles vertex DMA, Y
+   toggles FSAA, Start exits. The mode and the PVR render time are shown on
+   screen and printed on the serial console.
 */
 
 #include <stdio.h>
@@ -43,7 +51,20 @@ static pvr_init_params_t params = {
     .opb_overflow_count = 3,
 };
 
+/* Bins of each group with two groups: 16 words for the view ahead, 8 for
+   the mirror */
+static const pvr_list_group_params_t group_bins[2] = {
+    { { PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_16, PVR_BINSIZE_0, PVR_BINSIZE_0 } },
+    { { PVR_BINSIZE_8, PVR_BINSIZE_0, PVR_BINSIZE_8, PVR_BINSIZE_0, PVR_BINSIZE_0 } },
+};
+
+/* Vertex buffers for DMA mode, one per list used (half of each per frame) */
+#define VERTBUF_SIZE (256 * 1024)
+static uint8_t op_buf[VERTBUF_SIZE] __attribute__((aligned(32)));
+static uint8_t tr_buf[VERTBUF_SIZE] __attribute__((aligned(32)));
+
 static int fsaa;            /* FSAA on? */
+static int dma;             /* Vertex DMA on? */
 static float xs = 1.0f;     /* Horizontal scale: 2 with FSAA */
 
 #define TXT_W 512
@@ -74,30 +95,37 @@ static void text_render_time(char *buf, size_t size) {
 
     /* Right after pvr_init(), there is no render time yet. */
     if(stats.rnd_last_time < 1000000000ULL)
-        snprintf(buf, size, "PVR render %.2f ms  (A/Y/Start)",
+        snprintf(buf, size, "PVR render %.2f ms  (A/X/Y/Start)",
                  (double)stats.rnd_last_time / 1e6);
     else
-        snprintf(buf, size, "PVR render -- ms  (A/Y/Start)");
+        snprintf(buf, size, "PVR render -- ms  (A/X/Y/Start)");
 }
 
 static void compile_headers(void);
 
-/* (Re)initialize the PVR for the given number of groups and FSAA setting.
-   Returns 1 if it did. */
+/* (Re)initialize the PVR for the given number of groups and the FSAA and
+   DMA settings. Returns 1 if it did. */
 static int setup(int groups) {
-    static int cur_groups = -1, cur_fsaa = -1;
+    static int cur_groups = -1, cur_fsaa = -1, cur_dma = -1;
     pvr_poly_cxt_t cxt;
 
-    if(groups == cur_groups && fsaa == cur_fsaa)
+    if(groups == cur_groups && fsaa == cur_fsaa && dma == cur_dma)
         return 0;
 
     if(cur_groups >= 0)
         pvr_shutdown();
 
     params.list_group_count = groups;
+    params.list_groups = groups == 2 ? group_bins : NULL;
     params.fsaa_enabled = fsaa;
+    params.dma_enabled = dma;
     pvr_init(&params);
     pvr_set_bg_color(0.5f, 0.7f, 0.95f);
+
+    if(dma) {
+        pvr_set_vertbuf(PVR_LIST_OP_POLY, op_buf, VERTBUF_SIZE);
+        pvr_set_vertbuf(PVR_LIST_TR_POLY, tr_buf, VERTBUF_SIZE);
+    }
 
     xs = fsaa ? 2.0f : 1.0f;
     txt_tex = pvr_mem_malloc(sizeof(txt_buf));
@@ -111,6 +139,7 @@ static int setup(int groups) {
 
     cur_groups = groups;
     cur_fsaa = fsaa;
+    cur_dma = dma;
 
     return 1;
 }
@@ -457,7 +486,7 @@ int main(int argc, char *argv[]) {
     (void)argc;
     (void)argv;
 
-    printf("listcont_mirror: A = 1/2 groups, Y = FSAA, Start = exit\n");
+    printf("listcont_mirror: A = 1/2 groups, X = DMA, Y = FSAA, Start = exit\n");
 
     for(;;) {
         pressed = buttons_pressed();
@@ -470,6 +499,9 @@ int main(int argc, char *argv[]) {
             autocycle = 0;
         }
 
+        if(pressed & CONT_X)
+            dma = !dma;
+
         if(pressed & CONT_Y)
             fsaa = !fsaa;
 
@@ -481,10 +513,10 @@ int main(int argc, char *argv[]) {
         setup(two_groups ? 2 : 1);
 
         if((frame++ % 30) == 0 || pressed) {
-            snprintf(l1, sizeof(l1), "%s%s",
+            snprintf(l1, sizeof(l1), "%s%s%s",
                      two_groups ? "2 groups: mirror in group 1" :
                                 "1 group: banners over the mirror",
-                     fsaa ? ", FSAA" : "");
+                     dma ? ", DMA" : "", fsaa ? ", FSAA" : "");
             text_render_time(l2, sizeof(l2));
             text_set(l1, l2);
 
