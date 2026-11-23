@@ -107,6 +107,7 @@ This page serves as an index for all KallistiOS examples.
   - cheap_shadow
   - fb_tex
   - listcont_basic
+  - listcont_check
   - listcont_decal
   - listcont_mirror
   - listcont_sortmix

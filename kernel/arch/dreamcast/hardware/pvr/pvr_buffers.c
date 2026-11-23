@@ -12,6 +12,7 @@
 #include <dc/video.h>
 #include <kos/regfield.h>
 
+#include <string.h>
 #include "pvr_internal.h"
 
 /*
@@ -45,7 +46,6 @@ uint32_t pvr_ra_group_flags(int p, int group_count, bool presort) {
 }
 
 size_t pvr_ra_write(uint32_t tile_matrix, int tw, int th,
-                    const int bin_size[PVR_OPB_COUNT],
                     const pvr_ra_group_t *groups, int group_count) {
     uint32_t *vr;   /* Note: We're working in 4-byte pointer maths here */
     const pvr_ra_group_t *group;
@@ -99,7 +99,7 @@ size_t pvr_ra_write(uint32_t tile_matrix, int tw, int th,
                     if(group->opb[i] & PVR_RA_LIST_EMPTY)
                         vr[1 + i] = PVR_RA_LIST_EMPTY;
                     else
-                        vr[1 + i] = group->opb[i] + (bin_size[i] * tn);
+                        vr[1 + i] = group->opb[i] + (group->bin_size[i] * tn);
                 }
 
                 vr += PVR_RA_ENTRY_WORDS;
@@ -153,25 +153,31 @@ static uint32_t pvr_tile_matrix_key(void) {
 static void pvr_init_tile_matrix(int which) {
     volatile pvr_ta_buffers_t *buf;
     pvr_ra_group_t groups[PVR_MAX_LIST_GROUPS];
-    int bin_size[PVR_OPB_COUNT];
+    uint32_t base;
     int p, i;
 
     buf = pvr_state.ta_buffers + which;
 
-    for(i = 0; i < PVR_OPB_COUNT; i++)
-        bin_size[i] = pvr_state.opb_size[i];
-
     /* Each group has its own first object pointer blocks, one group after the
-       other in the OPB area. */
+       other in the OPB area, each list's blocks after the previous list's. */
     for(p = 0; p < pvr_state.group_count; p++) {
         groups[p].flags = pvr_group_flags(p);
+        base = buf->opb + pvr_state.group_opb[p];
 
-        for(i = 0; i < PVR_OPB_COUNT; i++)
-            groups[p].opb[i] = LIST_ENABLED(i) ?
-                buf->opb_addresses[i] + buf->opb_size * p : PVR_RA_LIST_EMPTY;
+        for(i = 0; i < PVR_OPB_COUNT; i++) {
+            groups[p].bin_size[i] = pvr_state.group_bin_size[p][i];
+
+            if(pvr_state.group_lists[p] & BIT(i)) {
+                groups[p].opb[i] = base;
+                base += groups[p].bin_size[i] * pvr_state.tw * pvr_state.th;
+            }
+            else {
+                groups[p].opb[i] = PVR_RA_LIST_EMPTY;
+            }
+        }
     }
 
-    pvr_ra_write(buf->tile_matrix, pvr_state.tw, pvr_state.th, bin_size,
+    pvr_ra_write(buf->tile_matrix, pvr_state.tw, pvr_state.th,
                  groups, pvr_state.group_count);
 
     buf->tile_matrix_key = pvr_tile_matrix_key();
@@ -241,8 +247,8 @@ up and placed at 0x000000 and 0x400000.
 void pvr_allocate_buffers(const pvr_init_params_t *params) {
     volatile pvr_ta_buffers_t   *buf;
     volatile pvr_frame_buffers_t    *fbuf;
-    int i, j;
-    uint32_t  outaddr, sconst, opb_size_accum, opb_total_size;
+    int i, j, g;
+    uint32_t  outaddr, sconst, opb_size_accum, opb_total_size, opb_group_max;
 
     /* Set screen sizes; pvr_init has ensured that we have a valid mode
        and all that by now, so we can freely dig into the vid_mode
@@ -276,49 +282,70 @@ void pvr_allocate_buffers(const pvr_init_params_t *params) {
     pvr_state.pclip_y = (pvr_state.pclip_bottom << 16) | (pvr_state.pclip_top);
 
     /* Look at active lists and figure out how much to allocate
-       for each poly type */
+       for each poly type, in each list group */
     opb_total_size = 0;
+    opb_group_max = 0;
+    pvr_state.lists_enabled = 0;
+    memset((void *)pvr_state.lists_done_target, 0,
+           sizeof(pvr_state.lists_done_target));
 
-    /* Previously, we specified BIT(20) to say that the OPB grows "down" when
-       the TA needs more than one. To make it grow "up" instead (increasing addresses),
-       we set 0 as the default value.
-     */
-#if 0
-    pvr_state.list_reg_mask = BIT(20);
-#else
-    pvr_state.list_reg_mask = 0;
-#endif
+    for(g = 0; g < pvr_state.group_count; g++) {
+        const int *sizes = params->list_groups ?
+                           params->list_groups[g].opb_sizes : params->opb_sizes;
+        uint32_t group_size = 0;
 
-    for(i = 0; i < PVR_OPB_COUNT; i++) {
-        pvr_state.opb_size[i] = WORDS_TO_BYTES(params->opb_sizes[i]);   /* in bytes */
+        /* Previously, we specified BIT(20) to say that the OPB grows "down"
+           when the TA needs more than one. To make it grow "up" instead
+           (increasing addresses), we set 0 as the default value. */
+        pvr_state.group_reg_mask[g] = 0;
+        pvr_state.group_lists[g] = 0;
+        pvr_state.group_opb[g] = opb_total_size;
 
-        /* Calculate the total size of the OPBs for this list */
-        opb_total_size += pvr_state.opb_size[i] * pvr_state.tw * pvr_state.th;
+        for(i = 0; i < PVR_OPB_COUNT; i++) {
+            /* in bytes */
+            pvr_state.group_bin_size[g][i] = WORDS_TO_BYTES(sizes[i]);
 
-        switch(params->opb_sizes[i]) {
-            case PVR_BINSIZE_0:
-                sconst = 0;
-                break;
-            case PVR_BINSIZE_8:
-                sconst = 1;
-                break;
-            case PVR_BINSIZE_16:
-                sconst = 2;
-                break;
-            case PVR_BINSIZE_32:
-                sconst = 3;
-                break;
-            default:
-                assert_msg(0, "invalid poly_buf_size");
-                sconst = 2;
-                break;
+            /* Calculate the total size of the OPBs for this list */
+            group_size += pvr_state.group_bin_size[g][i] * pvr_state.tw * pvr_state.th;
+
+            switch(sizes[i]) {
+                case PVR_BINSIZE_0:
+                    sconst = 0;
+                    break;
+                case PVR_BINSIZE_8:
+                    sconst = 1;
+                    break;
+                case PVR_BINSIZE_16:
+                    sconst = 2;
+                    break;
+                case PVR_BINSIZE_32:
+                    sconst = 3;
+                    break;
+                default:
+                    assert_msg(0, "invalid poly_buf_size");
+                    sconst = 2;
+                    break;
+            }
+
+            if(sconst > 0) {
+                pvr_state.group_lists[g] |= BIT(i);
+                pvr_state.group_reg_mask[g] |= sconst << (4 * i);
+                pvr_state.lists_done_target[i]++;
+            }
         }
 
-        if(sconst > 0) {
-            pvr_state.lists_enabled |= BIT(i);
-            pvr_state.list_reg_mask |= sconst << (4 * i);
-        }
+        pvr_state.lists_enabled |= pvr_state.group_lists[g];
+        opb_total_size += group_size;
+
+        if(group_size > opb_group_max)
+            opb_group_max = group_size;
     }
+
+    /* The first group's settings are the ones a new scene starts with */
+    pvr_state.list_reg_mask = pvr_state.group_reg_mask[0];
+
+    for(i = 0; i < PVR_OPB_COUNT; i++)
+        pvr_state.opb_size[i] = pvr_state.group_bin_size[0][i];
 
     /* Initialize each buffer set */
     for(i = 0; i < 2; i++) {
@@ -341,23 +368,22 @@ void pvr_allocate_buffers(const pvr_init_params_t *params) {
         /* N-byte align */
         outaddr = __align_up(outaddr, 128);
 
-        /* Object Pointer Blocks */
+        /* Object Pointer Blocks: the first OPBs of every list group, one
+           group after the other, then extra space for overflow (when one OPB
+           isn't big enough), shared by the groups and sized after the
+           largest. */
         buf->opb = outaddr;
         buf->opb_size = opb_total_size;
-
-        /* One set of first OPBs per list group, then extra space for
-           overflow (when one OPB isn't big enough). */
         buf->opb_overflow_count = params->opb_overflow_count;
-        outaddr += opb_total_size * (pvr_state.group_count + buf->opb_overflow_count);
+        buf->opb_overflow_size = opb_group_max * buf->opb_overflow_count;
+        outaddr += buf->opb_size + buf->opb_overflow_size;
 
-        /* Set up the opb pointers to each section */
+        /* Set up the opb pointers to each section of the first group */
         opb_size_accum = 0;
         for(j = 0; j < PVR_OPB_COUNT; j++) {
             buf->opb_addresses[j] = buf->opb + opb_size_accum;
             opb_size_accum += pvr_state.opb_size[j] * pvr_state.tw * pvr_state.th;
         }
-
-        assert(buf->opb_size == opb_size_accum);
 
         /* N-byte align */
         outaddr = __align_up(outaddr, 128);
